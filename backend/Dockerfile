@@ -29,6 +29,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # 複製應用程式原始碼與可能存在的 cookies.txt (防止 youtube bot 阻擋)
 COPY app/ ./app/
+COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY cookies.txt* ./
 
 # 建立 downloads 目錄（容器內暫存下載檔案用）
@@ -52,6 +53,9 @@ EXPOSE 8000
 # 健康檢查：定期 ping 根路徑
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -f http://localhost:8000/ || exit 1
+
+# 啟動前先更新 yt-dlp（YTDLP_AUTO_UPDATE=false 可關閉），再執行 CMD
+ENTRYPOINT ["docker-entrypoint.sh"]
 
 # 啟動指令（生產環境建議加 --workers 數量，依 VPS CPU 調整）
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
