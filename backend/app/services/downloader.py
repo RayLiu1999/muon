@@ -1,5 +1,7 @@
 import asyncio
 import os
+import shutil
+import tempfile
 import time
 import urllib.request
 import urllib.error
@@ -41,6 +43,9 @@ PLAYER_CLIENT_ATTEMPTS = (
     ['web_safari'],                 # 嘗試 6: Safari web client
     ['web_creator'],                # 嘗試 7: Creator client
 )
+
+# 容器掛載進來的主 cookie 檔；yt-dlp 只會拿到它的暫存副本，主檔不會被改寫
+COOKIE_SOURCE_PATH = os.getenv('YTDLP_COOKIES_PATH', 'cookies.txt')
 
 # 下載重試之間的等待秒數，降低 YouTube 風控觸發機率
 RETRY_SLEEP_SECONDS = float(os.getenv('YTDLP_RETRY_SLEEP_SECONDS', '2.5'))
@@ -153,7 +158,44 @@ def _cleanup_partial_downloads(task_id: str) -> None:
         print(f"[cleanup] 清理暫存下載檔時發生錯誤: {error}")
 
 
-def _build_ydl_opts(task_id: str, qc: dict, audio_format: str, player_clients: list[str] | None) -> dict:
+def _copy_cookiefile() -> str | None:
+    """
+    複製主 cookie 檔到暫存檔，交給單次 yt-dlp 使用。
+
+    yt-dlp 結束時會把 cookie jar 寫回 cookiefile；若 YouTube 撤銷了登入 session，
+    回應的 Set-Cookie 會刪掉登入 cookie，直接用主檔的話主檔就會被清空。
+    """
+    if not os.path.isfile(COOKIE_SOURCE_PATH):
+        return None
+    # mkstemp 建立的檔案權限為 0600，且不放在 DOWNLOAD_DIR，避免被下載清理流程誤刪
+    fd, temp_path = tempfile.mkstemp(prefix='muon-cookies-', suffix='.txt')
+    try:
+        with os.fdopen(fd, 'wb') as temp_file, open(COOKIE_SOURCE_PATH, 'rb') as source:
+            shutil.copyfileobj(source, temp_file)
+    except BaseException:
+        _remove_cookiefile(temp_path)
+        raise
+    return temp_path
+
+
+def _remove_cookiefile(path: str | None) -> None:
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"[cleanup] 刪除暫存 cookie 檔時發生錯誤: {error}")
+
+
+def _build_ydl_opts(
+    task_id: str,
+    qc: dict,
+    audio_format: str,
+    player_clients: list[str] | None,
+    cookiefile: str | None = None,
+) -> dict:
     common_opts = {
         'outtmpl': os.path.join(DOWNLOAD_DIR, f"{task_id}.%(ext)s"),
         'logger': MyLogger(),
@@ -166,11 +208,9 @@ def _build_ydl_opts(task_id: str, qc: dict, audio_format: str, player_clients: l
     if player_clients:
         common_opts['extractor_args'] = {'youtube': {'player_client': player_clients}}
 
-    # Use cookies for all configured retry clients.
-    # Current retry chain is web-based clients only, which can leverage cookies.
-    cookie_path = 'cookies.txt'
-    if os.path.isfile(cookie_path):
-        common_opts['cookiefile'] = cookie_path
+    # 不支援 cookie 的 client（如 android_vr、ios）會由 yt-dlp 自行忽略
+    if cookiefile:
+        common_opts['cookiefile'] = cookiefile
 
     if audio_format == 'mp4':
         return {
@@ -221,11 +261,14 @@ def download_audio_sync(source_id: str, task_id: str, quality: str = "best", aud
     last_error: Exception | None = None
 
     for index, player_clients in enumerate(PLAYER_CLIENT_ATTEMPTS):
-        ydl_opts = _build_ydl_opts(task_id, qc, audio_format, player_clients)
+        cookiefile: str | None = None
         try:
             if index > 0:
                 time.sleep(RETRY_SLEEP_SECONDS)
             _cleanup_partial_downloads(task_id)
+            # 每次嘗試都從主檔重新複製，避免上一次嘗試被清掉的登入 cookie 延續下去
+            cookiefile = _copy_cookiefile()
+            ydl_opts = _build_ydl_opts(task_id, qc, audio_format, player_clients, cookiefile)
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=True)
                 expected_filename = os.path.join(DOWNLOAD_DIR, f"{task_id}.{audio_format}")
@@ -250,6 +293,8 @@ def download_audio_sync(source_id: str, task_id: str, quality: str = "best", aud
 
             next_clients = PLAYER_CLIENT_ATTEMPTS[index + 1] if index + 1 < len(PLAYER_CLIENT_ATTEMPTS) else None
             print(f"[yt-dlp] player client {player_clients or ['default']} 失敗，切換至備援: {next_clients or ['default']}")
+        finally:
+            _remove_cookiefile(cookiefile)
 
     download_tasks[task_id]["status"] = "failed"
     download_tasks[task_id]["error"] = str(last_error) if last_error else '下載失敗'
