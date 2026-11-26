@@ -2,6 +2,8 @@ services:
   muon-backend:
     build: .
     image: muon-backend:latest
+    # 映像只在本機建置，不從 registry 拉取；Portainer 重新部署時也會重新 build
+    pull_policy: build
     ports:
       - "${HOST_IP:-127.0.0.1}:${PORT:-8000}:8000"
     restart: unless-stopped
